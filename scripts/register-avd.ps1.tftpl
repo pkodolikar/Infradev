@@ -1,0 +1,70 @@
+$ErrorActionPreference = 'Stop'
+$storageAccount = '${storage_account}'
+$containerName = 'avd-agent'
+$agentPath = Join-Path $env:TEMP 'RDAgent.msi'
+$bootloaderPath = Join-Path $env:TEMP 'RDAgentBootLoader.msi'
+$registrationToken = ${jsonencode(registration_token)}
+$packageFingerprint = '${bootloader_md5}-${agent_md5}'
+
+Write-Output "Using staged AVD package fingerprint $packageFingerprint."
+
+function Get-StorageAccessToken {
+    $tokenUri = 'http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https%3A%2F%2Fstorage.azure.com%2F'
+    $lastError = $null
+
+    for ($attempt = 1; $attempt -le 12; $attempt++) {
+        try {
+            $token = Invoke-RestMethod -UseBasicParsing -Uri $tokenUri -Headers @{ Metadata = 'true' } -TimeoutSec 30
+            return $token.access_token
+        } catch {
+            $lastError = $_
+            if ($attempt -lt 12) { Start-Sleep -Seconds 15 }
+        }
+    }
+
+    throw "Unable to obtain a managed-identity token for the AVD package mirror: $($lastError.Exception.Message)"
+}
+
+function Download-StorageBlob {
+    param(
+        [Parameter(Mandatory = $true)][string]$BlobName,
+        [Parameter(Mandatory = $true)][string]$DestinationPath
+    )
+
+    $blobUri = "https://$storageAccount.blob.core.windows.net/$containerName/$BlobName"
+    $lastError = $null
+
+    for ($attempt = 1; $attempt -le 12; $attempt++) {
+        try {
+            $headers = @{
+                Authorization = "Bearer $(Get-StorageAccessToken)"
+                'x-ms-date'   = [DateTime]::UtcNow.ToString('R')
+                'x-ms-version' = '2023-11-03'
+            }
+            Invoke-WebRequest -UseBasicParsing -Uri $blobUri -Headers $headers -OutFile $DestinationPath -TimeoutSec 300
+            if (-not (Test-Path -LiteralPath $DestinationPath -PathType Leaf)) {
+                throw "The AVD package download did not create $DestinationPath."
+            }
+            return
+        } catch {
+            $lastError = $_
+            if (Test-Path -LiteralPath $DestinationPath -PathType Leaf) {
+                Remove-Item -LiteralPath $DestinationPath -Force
+            }
+            if ($attempt -lt 12) { Start-Sleep -Seconds 15 }
+        }
+    }
+
+    throw "Unable to download $BlobName from the AVD package mirror: $($lastError.Exception.Message)"
+}
+
+Download-StorageBlob -BlobName 'RDAgentBootLoader.msi' -DestinationPath $bootloaderPath
+Download-StorageBlob -BlobName 'RDAgent.msi' -DestinationPath $agentPath
+
+$install = Start-Process msiexec.exe -ArgumentList @('/i', $bootloaderPath, '/quiet', '/norestart') -Wait -PassThru
+if ($install.ExitCode -notin @(0, 3010)) { throw "AVD bootloader installation failed with exit code $($install.ExitCode)." }
+
+$install = Start-Process msiexec.exe -ArgumentList @('/i', $agentPath, '/quiet', '/norestart', "REGISTRATIONTOKEN=$registrationToken") -Wait -PassThru
+if ($install.ExitCode -notin @(0, 3010)) { throw "AVD agent installation failed with exit code $($install.ExitCode)." }
+
+Remove-Item -LiteralPath $bootloaderPath, $agentPath -Force
